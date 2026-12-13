@@ -1,0 +1,26 @@
+{
+  "name": "AgentMesh",
+  "url": "https://YOUR_PUBLIC_AGENTMESH_URL",
+  "hook_attributes": {
+    "url": "https://YOUR_PUBLIC_AGENTMESH_URL/webhooks/github",
+    "active": true
+  },
+  "redirect_url": "https://YOUR_PUBLIC_AGENTMESH_URL/github/callback",
+  "callback_urls": [
+    "https://YOUR_PUBLIC_AGENTMESH_URL/github/callback"
+  ],
+  "setup_url": "https://YOUR_PUBLIC_AGENTMESH_URL/setup",
+  "setup_on_update": true,
+  "public": false,
+  "default_permissions": {
+    "metadata": "read",
+    "contents": "read",
+    "pull_requests": "read",
+    "actions": "read"
+  },
+  "default_events": [
+    "push",
+    "pull_request",
+    "workflow_run"
+  ]
+}

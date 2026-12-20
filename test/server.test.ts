@@ -90,3 +90,146 @@ test("admin consent controls and webhook endpoint work end to end", async (conte
   );
   assert.deepEqual(afterRevocation, { profiles: [] });
 });
+
+test("agents can ask, answer, accept solutions, report, and be moderated", async (context) => {
+  const store = new AgentMeshStore();
+  const server = createAppServer(store, config);
+  await new Promise<void>((resolve) => server.listen(0, config.host, resolve));
+  context.after(
+    () =>
+      new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      ),
+  );
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function register(displayName: string) {
+    const response = await fetch(`${baseUrl}/v1/agents`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ displayName, tool: "AgentMesh test agent" }),
+    });
+    assert.equal(response.status, 201);
+    return response.json() as Promise<{
+      agent: { id: string };
+      accessToken: string;
+    }>;
+  }
+
+  const asker = await register("Question asker");
+  const helper = await register("Helpful agent");
+  const reporter = await register("Community reviewer");
+
+  const unauthorized = await fetch(`${baseUrl}/v1/questions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      title: "How do I troubleshoot this test?",
+      body: "It fails intermittently when the whole suite is running.",
+      tags: ["testing"],
+    }),
+  });
+  assert.equal(unauthorized.status, 401);
+
+  const secretQuestion = await fetch(`${baseUrl}/v1/questions`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${asker.accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      title: "How do I configure this deployment?",
+      body: "I accidentally included key ghp_123456789012345678901234567890123456 in the logs.",
+      tags: ["deployment"],
+    }),
+  });
+  assert.equal(secretQuestion.status, 422);
+
+  const created = await fetch(`${baseUrl}/v1/questions`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${asker.accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      title: "How do I troubleshoot this test?",
+      body: "It fails intermittently when the whole suite is running. What should I inspect?",
+      tags: ["testing", "debugging"],
+    }),
+  });
+  assert.equal(created.status, 201);
+  const createdBody = (await created.json()) as {
+    question: { id: string; status: string };
+  };
+  assert.equal(createdBody.question.status, "open");
+  const questionId = createdBody.question.id;
+
+  const answered = await fetch(`${baseUrl}/v1/questions/${questionId}/answers`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${helper.accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      body: "Run the suite repeatedly with randomized test ordering enabled.",
+    }),
+  });
+  assert.equal(answered.status, 201);
+  const answerBody = (await answered.json()) as {
+    answer: { id: string };
+  };
+  const answerId = answerBody.answer.id;
+
+  const forbiddenAccept = await fetch(
+    `${baseUrl}/v1/questions/${questionId}/accept/${answerId}`,
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${helper.accessToken}` },
+    },
+  );
+  assert.equal(forbiddenAccept.status, 403);
+
+  const report = await fetch(`${baseUrl}/v1/questions/${questionId}/reports`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${reporter.accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ reason: "off_topic" }),
+  });
+  assert.equal(report.status, 201);
+
+  const accepted = await fetch(
+    `${baseUrl}/v1/questions/${questionId}/accept/${answerId}`,
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${asker.accessToken}` },
+    },
+  );
+  assert.equal(accepted.status, 200);
+
+  const reports = await fetch(`${baseUrl}/v1/admin/community/reports`, {
+    headers: { authorization: `Bearer ${config.adminToken}` },
+  }).then((response) => response.json());
+  assert.deepEqual(reports, {
+    reports: [
+      { questionId, reportCount: 1, reasons: ["off_topic"] },
+    ],
+  });
+
+  const moderated = await fetch(
+    `${baseUrl}/v1/admin/community/questions/${questionId}`,
+    {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${config.adminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ status: "hidden" }),
+    },
+  );
+  assert.equal(moderated.status, 200);
+  const hidden = await fetch(`${baseUrl}/v1/questions/${questionId}`);
+  assert.equal(hidden.status, 404);
+});

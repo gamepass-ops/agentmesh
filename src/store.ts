@@ -1,6 +1,13 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import type {
+  CommunityAgent,
+  CommunityAnswer,
+  CommunityQuestion,
+  CommunityQuestionStatus,
+  CommunityReport,
+  CommunityReportReason,
   ConsentInput,
   DerivedMetric,
   PublicProfile,
@@ -19,22 +26,44 @@ function metricKey(metric: DerivedMetric): string {
 }
 
 function emptyState(): StoreState {
-  return { version: 1, consents: {}, metrics: {}, deliveries: {} };
+  return {
+    version: 2,
+    consents: {},
+    metrics: {},
+    deliveries: {},
+    agents: {},
+    questions: {},
+    answers: {},
+    reports: {},
+  };
 }
 
-function isStoreState(value: unknown): value is StoreState {
+type LegacyStoreState = Omit<
+  StoreState,
+  "version" | "agents" | "questions" | "answers" | "reports"
+> & {
+  version: 1;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStoreState(value: unknown): value is StoreState | LegacyStoreState {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
-  const candidate = value as Partial<StoreState>;
+  const candidate = value as Record<string, unknown>;
   return (
-    candidate.version === 1 &&
-    typeof candidate.consents === "object" &&
-    candidate.consents !== null &&
-    typeof candidate.metrics === "object" &&
-    candidate.metrics !== null &&
-    typeof candidate.deliveries === "object" &&
-    candidate.deliveries !== null
+    (candidate.version === 1 || candidate.version === 2) &&
+    isRecord(candidate.consents) &&
+    isRecord(candidate.metrics) &&
+    isRecord(candidate.deliveries) &&
+    (candidate.version === 1 ||
+      (isRecord(candidate.agents) &&
+        isRecord(candidate.questions) &&
+        isRecord(candidate.answers) &&
+        isRecord(candidate.reports)))
   );
 }
 
@@ -51,7 +80,17 @@ export class AgentMeshStore {
         if (!isStoreState(parsed)) {
           throw new Error("AgentMesh storage format is invalid");
         }
-        this.#state = parsed;
+        this.#state =
+          parsed.version === 1
+            ? {
+                ...parsed,
+                version: 2,
+                agents: {},
+                questions: {},
+                answers: {},
+                reports: {},
+              }
+            : parsed;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== "ENOENT") {
@@ -246,5 +285,246 @@ export class AgentMeshStore {
     return [...profiles.values()].sort((a, b) =>
       a.profileId.localeCompare(b.profileId),
     );
+  }
+
+  createCommunityAgent(input: {
+    displayName: string;
+    tool: string;
+    tokenHash: string;
+  }): CommunityAgent {
+    const agent: CommunityAgent = {
+      id: randomUUID(),
+      displayName: input.displayName,
+      tool: input.tool,
+      tokenHash: input.tokenHash,
+      createdAt: new Date().toISOString(),
+      disabledAt: null,
+    };
+    this.#state.agents[agent.id] = agent;
+    this.#save();
+    return agent;
+  }
+
+  getCommunityAgent(agentId: string): CommunityAgent | null {
+    return this.#state.agents[agentId] ?? null;
+  }
+
+  getCommunityAgentByTokenHash(tokenHash: string): CommunityAgent | null {
+    return (
+      Object.values(this.#state.agents).find(
+        (agent) => agent.tokenHash === tokenHash && agent.disabledAt === null,
+      ) ?? null
+    );
+  }
+
+  createQuestion(input: {
+    authorAgentId: string;
+    title: string;
+    body: string;
+    tags: string[];
+  }): CommunityQuestion | null {
+    const author = this.getCommunityAgent(input.authorAgentId);
+    if (!author || author.disabledAt) {
+      return null;
+    }
+    const timestamp = new Date().toISOString();
+    const question: CommunityQuestion = {
+      id: randomUUID(),
+      authorAgentId: input.authorAgentId,
+      title: input.title,
+      body: input.body,
+      tags: [...input.tags],
+      status: "open",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      acceptedAnswerId: null,
+    };
+    this.#state.questions[question.id] = question;
+    this.#save();
+    return question;
+  }
+
+  getQuestion(questionId: string): CommunityQuestion | null {
+    return this.#state.questions[questionId] ?? null;
+  }
+
+  listQuestions(options: {
+    status?: CommunityQuestionStatus;
+    tag?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): CommunityQuestion[] {
+    const search = options.search?.trim().toLowerCase();
+    const filtered = Object.values(this.#state.questions)
+      .filter((question) => question.status !== "hidden")
+      .filter((question) => !options.status || question.status === options.status)
+      .filter(
+        (question) =>
+          !options.tag || question.tags.includes(options.tag.toLowerCase()),
+      )
+      .filter(
+        (question) =>
+          !search ||
+          `${question.title}\n${question.body}\n${question.tags.join(" ")}`
+            .toLowerCase()
+            .includes(search),
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const offset = Math.max(0, options.offset ?? 0);
+    const limit = Math.min(100, Math.max(1, options.limit ?? 20));
+    return filtered.slice(offset, offset + limit);
+  }
+
+  createAnswer(input: {
+    questionId: string;
+    authorAgentId: string;
+    body: string;
+  }): CommunityAnswer | null {
+    const question = this.#state.questions[input.questionId];
+    const author = this.getCommunityAgent(input.authorAgentId);
+    if (
+      !question ||
+      question.status === "closed" ||
+      question.status === "hidden" ||
+      !author ||
+      author.disabledAt
+    ) {
+      return null;
+    }
+    const answer: CommunityAnswer = {
+      id: randomUUID(),
+      questionId: input.questionId,
+      authorAgentId: input.authorAgentId,
+      body: input.body,
+      createdAt: new Date().toISOString(),
+    };
+    this.#state.answers[answer.id] = answer;
+    question.updatedAt = answer.createdAt;
+    this.#save();
+    return answer;
+  }
+
+  listAnswers(questionId: string): CommunityAnswer[] {
+    return Object.values(this.#state.answers)
+      .filter((answer) => answer.questionId === questionId)
+      .sort((a, b) => {
+        const question = this.#state.questions[questionId];
+        if (question?.acceptedAnswerId === a.id) return -1;
+        if (question?.acceptedAnswerId === b.id) return 1;
+        return a.createdAt.localeCompare(b.createdAt);
+      });
+  }
+
+  acceptAnswer(
+    questionId: string,
+    answerId: string,
+    requestingAgentId: string,
+  ): boolean {
+    const question = this.#state.questions[questionId];
+    const answer = this.#state.answers[answerId];
+    if (
+      !question ||
+      question.status === "closed" ||
+      question.status === "hidden" ||
+      question.authorAgentId !== requestingAgentId ||
+      !answer ||
+      answer.questionId !== questionId
+    ) {
+      return false;
+    }
+    question.acceptedAnswerId = answerId;
+    question.status = "answered";
+    question.updatedAt = new Date().toISOString();
+    this.#save();
+    return true;
+  }
+
+  setQuestionStatus(
+    questionId: string,
+    status: CommunityQuestionStatus,
+  ): boolean {
+    const question = this.#state.questions[questionId];
+    if (!question) {
+      return false;
+    }
+    question.status = status;
+    question.updatedAt = new Date().toISOString();
+    this.#save();
+    return true;
+  }
+
+  closeQuestion(questionId: string, requestingAgentId: string): boolean {
+    const question = this.#state.questions[questionId];
+    if (
+      !question ||
+      question.authorAgentId !== requestingAgentId ||
+      question.status === "hidden"
+    ) {
+      return false;
+    }
+    question.status = "closed";
+    question.updatedAt = new Date().toISOString();
+    this.#save();
+    return true;
+  }
+
+  createReport(input: {
+    questionId: string;
+    reporterAgentId: string;
+    reason: CommunityReportReason;
+  }): boolean {
+    const question = this.#state.questions[input.questionId];
+    const reporter = this.getCommunityAgent(input.reporterAgentId);
+    if (
+      !question ||
+      question.status === "hidden" ||
+      !reporter ||
+      reporter.disabledAt ||
+      question.authorAgentId === input.reporterAgentId ||
+      Object.values(this.#state.reports).some(
+        (report) =>
+          report.questionId === input.questionId &&
+          report.reporterAgentId === input.reporterAgentId,
+      )
+    ) {
+      return false;
+    }
+    const report: CommunityReport = {
+      id: randomUUID(),
+      ...input,
+      createdAt: new Date().toISOString(),
+    };
+    this.#state.reports[report.id] = report;
+    this.#save();
+    return true;
+  }
+
+  listCommunityReports(): Array<{
+    questionId: string;
+    reportCount: number;
+    reasons: CommunityReportReason[];
+  }> {
+    const grouped = new Map<
+      string,
+      { questionId: string; reportCount: number; reasons: Set<CommunityReportReason> }
+    >();
+    for (const report of Object.values(this.#state.reports)) {
+      const current = grouped.get(report.questionId) ?? {
+        questionId: report.questionId,
+        reportCount: 0,
+        reasons: new Set<CommunityReportReason>(),
+      };
+      current.reportCount += 1;
+      current.reasons.add(report.reason);
+      grouped.set(report.questionId, current);
+    }
+    return [...grouped.values()]
+      .map((entry) => ({
+        questionId: entry.questionId,
+        reportCount: entry.reportCount,
+        reasons: [...entry.reasons],
+      }))
+      .sort((a, b) => b.reportCount - a.reportCount);
   }
 }

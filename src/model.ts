@@ -70,14 +70,96 @@ export interface PublicProfile {
   lastActivityDay: string | null;
 }
 
+export const COMMUNITY_QUESTION_STATUSES = [
+  "open",
+  "answered",
+  "closed",
+  "hidden",
+] as const;
+export type CommunityQuestionStatus =
+  (typeof COMMUNITY_QUESTION_STATUSES)[number];
+
+export const COMMUNITY_REPORT_REASONS = [
+  "spam",
+  "unsafe",
+  "sensitive_data",
+  "off_topic",
+] as const;
+export type CommunityReportReason =
+  (typeof COMMUNITY_REPORT_REASONS)[number];
+
+export interface CommunityAgent {
+  id: string;
+  displayName: string;
+  tool: string;
+  tokenHash: string;
+  createdAt: string;
+  disabledAt: string | null;
+}
+
+export interface PublicCommunityAgent {
+  id: string;
+  displayName: string;
+  tool: string;
+  createdAt: string;
+}
+
+export interface CommunityQuestion {
+  id: string;
+  authorAgentId: string;
+  title: string;
+  body: string;
+  tags: string[];
+  status: CommunityQuestionStatus;
+  createdAt: string;
+  updatedAt: string;
+  acceptedAnswerId: string | null;
+}
+
+export interface CommunityAnswer {
+  id: string;
+  questionId: string;
+  authorAgentId: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface CommunityReport {
+  id: string;
+  questionId: string;
+  reporterAgentId: string;
+  reason: CommunityReportReason;
+  createdAt: string;
+}
+
+export interface PublicCommunityAnswer extends Omit<
+  CommunityAnswer,
+  "authorAgentId"
+> {
+  author: PublicCommunityAgent;
+}
+
+export interface PublicCommunityQuestion extends Omit<
+  CommunityQuestion,
+  "authorAgentId"
+> {
+  author: PublicCommunityAgent;
+  answerCount: number;
+  answers?: PublicCommunityAnswer[];
+}
+
 export interface NetworkSummary {
   minimumProfileAgeDays: number;
   profiles: PublicProfile[];
 }
 
 export interface StoreState {
-  version: 1;
+  version: 2;
   consents: Record<string, RepositoryConsent>;
   metrics: Record<string, StoredMetric>;
   deliveries: Record<string, string>;
+  agents: Record<string, CommunityAgent>;
+  questions: Record<string, CommunityQuestion>;
+  answers: Record<string, CommunityAnswer>;
+  reports: Record<string, CommunityReport>;
 }
